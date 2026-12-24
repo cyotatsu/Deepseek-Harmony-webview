@@ -169,12 +169,12 @@ export struct FloatingBar {
   // 手势基准
   private dragBaseCx: number = 0;
   private dragBaseCy: number = 0;
-  /** 进入拖动态那一刻的手指屏幕坐标（vp）：位移从这里算起 */
+  /** 进入拖动态那一刻的手指窗口坐标（vp）：位移从这里算起 */
   private dragFingerX: number = 0;
   private dragFingerY: number = 0;
-  /** 按下时的手指屏幕坐标（vp）：用于判断是否越过拖动阈值 */
-  private downScreenX: number = 0;
-  private downScreenY: number = 0;
+  /** 按下时的手指窗口坐标（vp）：用于判断是否越过拖动阈值 */
+  private downWinX: number = 0;
+  private downWinY: number = 0;
   private idleTimer: number = -1;
   // ── 位置持久化 ──
   /** 上次保存的位移（相对右下角默认位置）；拿到页面尺寸后换算成屏幕坐标 */
@@ -862,7 +862,7 @@ export struct FloatingBar {
    *
    * 现在三件事都放在 onTouch 里自己判断，靠时间（按压时长）与距离（DRAG_SLOP）区分：
    *   · Down：记下按下点与时间，按钮进入按下态；
-   *   · Move：位移越过阈值即开始拖动，之后每帧都用「手指屏幕坐标 + 起手偏移」算球心，
+   *   · Move：位移越过阈值即开始拖动，之后每帧都用「手指窗口坐标 + 起手偏移」算球心，
    *           1:1 跟手、无缓动；
    *   · Up：拖动过就收尾（甩动吸附 / 最近边吸附 / 落盘）；没拖动就当作轻点。
    *
@@ -877,8 +877,8 @@ export struct FloatingBar {
       this.lastOffX = 0;
       this.lastOffY = 0;
       if (touch !== undefined) {
-        this.downScreenX = touch.screenX;
-        this.downScreenY = touch.screenY;
+        this.downWinX = touch.windowX;
+        this.downWinY = touch.windowY;
       }
       return;
     }
@@ -887,16 +887,16 @@ export struct FloatingBar {
         return;
       }
       if (!this.isDragging) {
-        const dx: number = touch.screenX - this.downScreenX;
-        const dy: number = touch.screenY - this.downScreenY;
+        const dx: number = touch.windowX - this.downWinX;
+        const dy: number = touch.windowY - this.downWinY;
         // 还没越过阈值：按抖动忽略，轻点时按钮不会乱晃
         if (dx * dx + dy * dy < this.DRAG_SLOP * this.DRAG_SLOP) {
           return;
         }
-        this.onFabDragStart(this.downScreenX, this.downScreenY);
+        this.onFabDragStart(this.downWinX, this.downWinY);
       }
-      const offX: number = touch.screenX - this.dragFingerX;
-      const offY: number = touch.screenY - this.dragFingerY;
+      const offX: number = touch.windowX - this.dragFingerX;
+      const offY: number = touch.windowY - this.dragFingerY;
       // 记录本次拖动的位移，松手时据此判断「顺向甩动」
       this.lastOffX = offX;
       this.lastOffY = offY;

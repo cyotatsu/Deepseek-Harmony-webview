@@ -9,6 +9,7 @@ import { resourceManager, i18n } from '@kit.LocalizationKit';
 import { connection } from '@kit.NetworkKit';
 import { util } from '@kit.ArkTS';
 import { hilog } from '@kit.PerformanceAnalysisKit';
+import { inputDevice } from '@kit.InputKit';
 import { window, promptAction } from '@kit.ArkUI';
 import { camera, cameraPicker } from '@kit.CameraKit';
 import { UPLOAD_FILTER_EXTENSIONS } from '../common/AllowedFileExtensions';
@@ -25,6 +26,7 @@ import { buildUserAgent, buildViewportFixScript, buildResizeNotifyScript,
   buildProbeScript, buildOverlayProbeScript, buildOverlayDismissScript, buildOverlayCloseScript,
   parseOverlayKind, OVERLAY_PREVIEW, OVERLAY_CONFIRM, OVERLAY_FLOAT,
   isDismissClicked, buildComposerAutoHideScript, buildKeyboardStateScript, buildRetryFocusScript,
+  buildRefocusComposerScript,
   buildBaseFontProbeScript,
   buildPageThemeProbeScript,
   buildMathRepairScript,
@@ -182,6 +184,13 @@ struct Index {
   // 键盘避让高度（vp）。键盘是浮层、不改变窗口尺寸，页面底部会落到键盘之下，
   // 悬浮操作条需要按此抬高，否则会被键盘遮挡。
   @State keyboardHeightVp: number = 0;
+  // 是否见过「物理键盘按键」。见过之后 blurOnKeyboardHideMode 恒为 SILENT：
+  // 用物理键盘打字时，按第一个键系统会收起软键盘，而那一瞬间 keyboardHeightVp 仍 > 0，
+  // BLUR 会把输入框失焦，按键就进不去了（见 blurOnKeyboardHideMode 处的注释）。
+  @State hardwareKeyboard: boolean = false;
+  // 最近一次物理键盘按键的设备 id（键盘被拔掉时用来复位上面的标记）
+  private hardwareKeyboardId: number = -1;
+  private inputDeviceChangeHandler: ((info: inputDevice.DeviceListener) => void) | null = null;
   // 状态栏避让高度（vp）。底部沉浸开启后布局延伸到系统栏区域，顶部需要按此补 padding，
   // 视觉上仍是一条正常的状态栏，而不是内容压到状态栏文字下面。
   @State statusBarHeightVp: number = 0;
@@ -223,6 +232,36 @@ struct Index {
   aboutToAppear(): void {
     // 检测是否为 2in1/PC 设备
     this.isPC = deviceInfo.deviceType === '2in1';
+    // 监听物理键盘热插拔：键盘被移除后恢复「软键盘收起即 BLUR」的默认防线。
+    // 若上次记录的物理键盘已经不在了（应用在后台时被拔掉），这里顺手复位。
+    try {
+      if (this.hardwareKeyboard) {
+        inputDevice.getDeviceList().then((ids: Array<number>) => {
+          if (ids.indexOf(this.hardwareKeyboardId) < 0) {
+            this.hardwareKeyboard = false;
+            this.hardwareKeyboardId = -1;
+            hilog.info(DOMAIN, TAG, 'Stored hardware keyboard is gone, blur-on-hide restored');
+          }
+        }).catch((err: BusinessError) => {
+          hilog.warn(DOMAIN, TAG, 'input device list failed %{public}d', err.code);
+        });
+      }
+      if (!this.inputDeviceChangeHandler) {
+        this.inputDeviceChangeHandler = (info: inputDevice.DeviceListener): void => {
+          try {
+            if (info.type === 'remove' && this.hardwareKeyboard && info.deviceId === this.hardwareKeyboardId) {
+              this.hardwareKeyboard = false;
+              this.hardwareKeyboardId = -1;
+              hilog.info(DOMAIN, TAG, 'Hardware keyboard removed, blur-on-hide restored');
+            }
+          } catch (e1) {
+          }
+        };
+        inputDevice.on('change', this.inputDeviceChangeHandler);
+      }
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'Failed to register input device listener');
+    }
     this.setupKeyboardAvoid();
     this.restoreUiPrefs();
     this.startDebugProbe();
@@ -293,6 +332,15 @@ struct Index {
       }
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'avoid area unregister failed');
+    }
+    // 取消输入设备监听
+    try {
+      if (this.inputDeviceChangeHandler) {
+        inputDevice.off('change', this.inputDeviceChangeHandler);
+        this.inputDeviceChangeHandler = null;
+      }
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'Failed to unregister input device listener');
     }
     // 取消网络监听，避免内存泄漏
     try {
@@ -375,7 +423,17 @@ struct Index {
           // 「点图片莫名弹出键盘」的根源之一：点图片使 Web 组件的焦点/激活状态发生变化，
           // 内核按自动策略又为那个仍然聚焦的输入框把键盘弹了回来。
           // 改成 BLUR 后不存在残留焦点，从机制上断掉这条链路。
-          .blurOnKeyboardHideMode(BlurOnKeyboardHideMode.BLUR)
+          //
+          // 但 BLUR 只在「真在用软键盘」的时候才启用：
+          //   · 软键盘没收起时 keyboardHeightVp > 0 → BLUR（原防线不变）；
+          //   · 一旦见过物理键盘按键（hardwareKeyboard）→ 恒 SILENT：
+          //     真机日志显示，接着无线键盘打字时按第一个键系统会收起软键盘，
+          //     而隐藏的**那一瞬间** keyboardHeightVp 还 > 0，若按原条件走 BLUR，
+          //     输入框会在这时失焦，后面的按键（deviceId=8、unicode 有效）虽然到达了
+          //     Web 组件却打不进输入框。物理键盘拔掉后（inputDevice change）复位。
+          .blurOnKeyboardHideMode((this.keyboardHeightVp > 0 && !this.hardwareKeyboard)
+            ? BlurOnKeyboardHideMode.BLUR
+            : BlurOnKeyboardHideMode.SILENT)
           .darkMode(2)  // WebDarkMode.Auto: 跟随系统深色模式，传递 prefers-color-scheme 给网页
           .backgroundColor($r('app.color.web_background'))
           .width('100%')
@@ -437,6 +495,24 @@ struct Index {
               hilog.warn(DOMAIN, TAG, 'onConsole handling failed');
             }
             // 不消费，保持页面自身 console 行为不变
+            return false;
+          })
+          // 物理键盘（USB / 蓝牙）的按键会到达这里；软键盘（输入法）的输入不会
+          // （真机：点软键盘的 Q 没有任何 onInterceptKeyEvent，只有 uinput/无线键盘才有）。
+          // 目的有两个：① 确认用户在用物理键盘 → 把 blurOnKeyboardHideMode 永久切到 SILENT
+          // （见上方注释）；② 首次按键时输入框已经被 BLUR 失焦，把焦点还给主输入框。
+          .onInterceptKeyEvent((event: KeyEvent) => {
+            try {
+              const uni: number = event.unicode !== undefined ? event.unicode : 0;
+              if (uni > 0 && !this.hardwareKeyboard) {
+                this.hardwareKeyboard = true;
+                this.hardwareKeyboardId = event.deviceId;
+                hilog.info(DOMAIN, TAG, 'Hardware key seen (dev=%{public}d uni=%{public}d), blur-on-hide off',
+                  event.deviceId, uni);
+                this.scheduleComposerRefocus();
+              }
+            } catch (e) {
+            }
             return false;
           })
           .onPageBegin((event) => {
@@ -1104,9 +1180,13 @@ struct Index {
 
 
 
-  /** 统一小提示，避免到处写 showToast */
+  /** 统一小提示，避免到处写 showToast；窗口未就绪时弹窗接口可能抛异常，这里统一吞掉 */
   private toast(message: Resource): void {
-    this.getUIContext().getPromptAction().showToast({ message: message, duration: 2000 });
+    try {
+      this.getUIContext().getPromptAction().showToast({ message: message, duration: 2000 });
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'toast failed');
+    }
   }
 
   /**
@@ -1287,6 +1367,28 @@ struct Index {
   }
 
   /**
+   * 物理键盘按键到达后，把焦点还给主输入框（仅当当前没有可编辑元素聚焦时）。
+   *
+   * 首次按物理键盘的键：系统先收起软键盘 → 那一瞬间仍走 BLUR → 输入框失焦，
+   * 这个键本身通常进不去。延迟约 90ms 后再 focus 回来，之后的按键就能正常输入。
+   */
+  private scheduleComposerRefocus(): void {
+    setTimeout(() => {
+      try {
+        this.controller.runJavaScript(buildRefocusComposerScript())
+          .then((result: string) => {
+            hilog.info(DOMAIN, TAG, 'Composer refocus after hardware key: %{public}s', result);
+          })
+          .catch((err: BusinessError) => {
+            hilog.warn(DOMAIN, TAG, 'composer refocus failed: %{public}d', err.code);
+          });
+      } catch (err) {
+        hilog.warn(DOMAIN, TAG, 'Failed to run composer refocus');
+      }
+    }, 90);
+  }
+
+  /**
    * 切换内核的软键盘自动策略。
    *
    * @param allowAuto true = DEFAULT（组件激活状态变化时系统可自动显示/隐藏键盘），
@@ -1360,9 +1462,7 @@ struct Index {
   /** 重置悬浮条位置：写请求键，悬浮条的 @Watch 会复位到默认位置 */
   private resetFabPosition(): void {
     this.fabResetPos = true;
-    this.getUIContext().getPromptAction().showToast({
-      message: $r('app.string.toast_fab_reset')
-    });
+    this.toast($r('app.string.toast_fab_reset'));
   }
 
 
@@ -1676,8 +1776,11 @@ struct Index {
       return this.katexSource;
     }
     try {
-      const data: Uint8Array =
-        getContext(this).resourceManager.getRawFileContentSync('katex/katex.min.js');
+      const host: common.Context | undefined = this.getUIContext().getHostContext();
+      if (host === undefined) {
+        return '';
+      }
+      const data: Uint8Array = host.resourceManager.getRawFileContentSync('katex/katex.min.js');
       const decoder: util.TextDecoder = util.TextDecoder.create('utf-8');
       const text: string = decoder.decodeToString(data);
       if (text !== '') {
@@ -1844,7 +1947,7 @@ struct Index {
       return;
     }
     this.displayFixOn = enabled;
-    const ctx = getContext(this) as common.UIAbilityContext;
+    const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
     saveDisplayFix(ctx, enabled);
     if (!enabled) {
       this.stopTableRepair();

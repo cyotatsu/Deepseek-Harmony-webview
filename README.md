@@ -79,12 +79,12 @@ entry/src/main/ets/
 | 要求 | 版本 |
 |------|------|
 | DevEco Studio | 6.0+ |
-| HarmonyOS SDK | API 23+ |
+| HarmonyOS SDK | API 26+（最低兼容 API 23） |
 | 权限 | `ohos.permission.INTERNET`、`ohos.permission.GET_NETWORK_INFO`、`ohos.permission.MICROPHONE`（语音输入，运行时申请） |
 
 ## 版本
 
-`dev.cyotatsu.deepseek.oh` — v1.1.7.1 (1010071)
+`dev.cyotatsu.deepseek.oh` — v1.1.8.0 (1010080)
 
 `versionCode` 编码规则：`主版本×1000000 + 次版本×10000 + 修订×10 + 构建`。
 发版只需改 `AppScope/app.json5` 的 `versionName` 与 `versionCode`

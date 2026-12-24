@@ -654,6 +654,40 @@ export function buildRetryFocusScript(): string {
 }
 
 /**
+ * 物理键盘按键把输入框失焦之后，把焦点还给「主输入框」。
+ *
+ * 首次按物理键盘的键时系统会收起软键盘；那一瞬间仍走 BLUR，DOM 焦点已经丢掉了
+ * （这个键本身通常也进不去）。此时只要把主输入框 focus 回来，之后（已切到 SILENT）
+ * 的按键就能正常输入。已经有可编辑元素持有焦点时什么都不做，不抢用户正在编辑的内容。
+ */
+export function buildRefocusComposerScript(): string {
+  return `(function () {
+    try {
+      var ae = document.activeElement;
+      if (ae && ae.matches && ae.matches('textarea, input, [contenteditable="true"]')) { return 'already-focused'; }
+      var el = null;
+      var c = window.__dsComposer;
+      if (c && document.contains(c)) {
+        el = c.querySelector('textarea, input, [contenteditable="true"]');
+      }
+      if (!el) {
+        var list = document.querySelectorAll('textarea, [contenteditable="true"], input[type="text"], input:not([type])');
+        for (var i = 0; i < list.length; i++) {
+          var t = list[i];
+          var ph = String(t.getAttribute('placeholder') || '') + ' ' + String(t.getAttribute('aria-label') || '');
+          if (ph.indexOf('DeepSeek') >= 0 || ph.indexOf('deepseek') >= 0) { el = t; break; }
+        }
+      }
+      if (!el) { return 'no-editable'; }
+      el.focus();
+      return document.activeElement === el ? 'refocused' : 'focus-failed';
+    } catch (e) {
+      return 'refocus-error';
+    }
+  })();`;
+}
+
+/**
  * 安装「编辑历史消息时隐藏主对话框」的脚本。
  *
  * 需求：**键盘弹出 + 正在内联编辑历史消息**时，底部主对话框（输入框 + 深度思考 /
