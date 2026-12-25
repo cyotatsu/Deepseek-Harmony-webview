@@ -2,8 +2,8 @@
   "app": {
     "bundleName": "dev.cyotatsu.deepseek.oh",
     "vendor": "cyotatsu",
-    "versionCode": 1010080,
-    "versionName": "1.1.8.0",
+    "versionCode": 1010081,
+    "versionName": "1.1.8.1",
     "buildVersion": "1",
     "icon": "$media:layered_image",
     "label": "$string:app_name"

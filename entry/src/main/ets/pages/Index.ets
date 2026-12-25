@@ -38,6 +38,7 @@ import { buildUserAgent, buildViewportFixScript, buildResizeNotifyScript,
   buildHistoryFetchScript,
   VIEWPORT_RESIZE_DEBOUNCE_MS } from '../common/WebViewport';
 import { buildFocusGuardScript, ENABLE_IMAGE_TAP_FOCUS_GUARD } from '../common/WebInputGuard';
+import { isExternalKeyboard } from '../common/HardwareKeyboard';
 import { decideBackAction, BackContext, EXIT_CONFIRM_WINDOW_MS,
   BACK_ACTION_DISMISS_MODAL, BACK_ACTION_DISMISS_OVERLAY, BACK_ACTION_WEB_BACK,
   BACK_ACTION_DISMISS_PREVIEW, BACK_ACTION_DISMISS_CONFIRM,
@@ -52,7 +53,7 @@ import { isRefreshConfirmSkipped, setRefreshConfirmSkipped,
   isFloatingHideOnSnap, setFloatingHideOnSnap,
   isFloatingAutoSnap, setFloatingAutoSnap,
   loadTextZoom, saveTextZoom, loadWebDark, saveWebDark,
-  loadDisplayFix, saveDisplayFix } from '../common/UiPrefs';
+  loadDisplayFix, saveDisplayFix, loadHardwareKeyboardId, saveHardwareKeyboardId } from '../common/UiPrefs';
 import { KEY_FAB_HIDE_ON_SNAP, KEY_FAB_AUTO_SNAP, KEY_FAB_RESET_POS,
   KEY_WEB_TEXT_ZOOM } from '../common/AppConfig';
 import { clampTextZoom, TEXT_ZOOM_DEFAULT } from '../common/FontZoom';
@@ -114,6 +115,23 @@ const THEME_PROBE_BURST_TIMES: number = 6;
  * 悬浮球和外壳就冻结在上一次的颜色。这里兜底强制复位。
  */
 const PAGE_LOAD_WATCHDOG_MS: number = 15000;
+
+/**
+ * 鼠标右键 / 长按的默认上下文菜单（CUT / COPY / PASTE / SELECT_ALL）。
+ *
+ * ArkWeb 的 enableDefaultContextMenu 是 API 24 新增的 Web 属性，且“不调用时默认不启用”：
+ * 应用从未开启它，所以右键（鼠标）没有任何反应 —— 不是被我们的代码拦截。
+ *
+ * 该属性在 API 23 的设备上并不存在，直接写在属性链里会运行时抛 not callable，
+ * 因此放在 AttributeModifier 里按 sdkApiVersion 判断：API >= 24 才启用，API 23 保持原样。
+ */
+class WebDefaultContextMenuModifier implements AttributeModifier<WebAttribute> {
+  applyNormalAttribute(instance: WebAttribute): void {
+    if (deviceInfo.sdkApiVersion >= 24) {
+      instance.enableDefaultContextMenu(true);
+    }
+  }
+}
 
 @Entry
 @Component
@@ -184,11 +202,15 @@ struct Index {
   // 键盘避让高度（vp）。键盘是浮层、不改变窗口尺寸，页面底部会落到键盘之下，
   // 悬浮操作条需要按此抬高，否则会被键盘遮挡。
   @State keyboardHeightVp: number = 0;
-  // 是否见过「物理键盘按键」。见过之后 blurOnKeyboardHideMode 恒为 SILENT：
-  // 用物理键盘打字时，按第一个键系统会收起软键盘，而那一瞬间 keyboardHeightVp 仍 > 0，
-  // BLUR 会把输入框失焦，按键就进不去了（见 blurOnKeyboardHideMode 处的注释）。
+  // 当前是否接着外接键盘（USB / 蓝牙）。为 true 时 blurOnKeyboardHideMode 恒为 SILENT：
+  // 用外接键盘打字时，按第一个键系统会收起软键盘，而那一瞬间 keyboardHeightVp 仍 > 0，
+  // BLUR 会把输入框失焦 —— 主输入框还能补焦，重命名 / 搜索框会被站点直接退出编辑。
+  // 两个来源：① 启动 / 热插拔时扫描输入设备预判（refreshHardwareKeyboardPresence）；
+  // ② onInterceptKeyEvent 真收到过外接键盘按键。键盘拔掉后复位。
   @State hardwareKeyboard: boolean = false;
-  // 最近一次物理键盘按键的设备 id（键盘被拔掉时用来复位上面的标记）
+  // 默认右键菜单的修饰器（内部按 sdkApiVersion 判断，API 23 上不调用 API 24 的属性）
+  private readonly webMenuModifier: WebDefaultContextMenuModifier = new WebDefaultContextMenuModifier();
+  // 最近一次外接键盘按键 / 检测到的设备 id（键盘被拔掉时用来复位上面的标记，并记进偏好）
   private hardwareKeyboardId: number = -1;
   private inputDeviceChangeHandler: ((info: inputDevice.DeviceListener) => void) | null = null;
   // 状态栏避让高度（vp）。底部沉浸开启后布局延伸到系统栏区域，顶部需要按此补 padding，
@@ -229,36 +251,101 @@ struct Index {
   @State noMoreRefreshPrompt: boolean = false;
   private pendingFileListHandler: ((fileList: Array<string>) => void) | null = null;
 
+  /**
+   * 预判当前是否连着外接键盘（USB / 蓝牙），并据此设置 {@link hardwareKeyboard}。
+   *
+   * 为什么不能只等「见到第一个按键」再判断：真机日志显示，接着无线键盘打字时，
+   * 系统的顺序是「先收起软键盘（keyboardHeightVp → 0）→ 之后按键才到 onInterceptKeyEvent」。
+   * 键盘收起那一刻若还是 BLUR，网页输入框会先被内核失焦：主输入框还能靠补焦救回来，
+   * 但侧栏「重命名对话」、搜索框这类站点在 blur 时就退出编辑态的输入框，会直接丢掉编辑。
+   * 所以只要检测到外接键盘在，就要在按下第一个键之前把 blurOnKeyboardHideMode 设为 SILENT。
+   *
+   * 判据见 common/HardwareKeyboard：sources 含 'keyboard' 且 keyboardType 是字母 / 数字键盘。
+   * 平板内建的伪键盘设备（soundtrigger_input_dev、hisi_pmic_gpio_key、ponkey_on …）
+   * keyboardType 都是 UNKNOWN，手写笔 M-Pencil Keyboard 是 HANDWRITING_PEN，都不算。
+   * 另外，上次真正收到过按键的设备 id 会记进偏好：冷启动时该设备还在的话（哪怕它报的
+   * keyboardType 是 UNKNOWN），也继续认作外接键盘。
+   */
+  private refreshHardwareKeyboardPresence(): void {
+    try {
+      inputDevice.getDeviceList().then((ids: Array<number>) => {
+        let found: number = -1;
+        for (let i = 0; i < ids.length; i++) {
+          const id: number = ids[i];
+          try {
+            const info: inputDevice.InputDeviceData = inputDevice.getDeviceInfoSync(id);
+            let kt: number = -1;
+            try {
+              kt = inputDevice.getKeyboardTypeSync(id);
+            } catch (e0) {
+              kt = -1;
+            }
+            if (isExternalKeyboard(info.sources as Array<string>, kt)) {
+              found = id;
+              break;
+            }
+          } catch (e1) {
+          }
+        }
+        if (found < 0 && this.hardwareKeyboardId >= 0 && ids.indexOf(this.hardwareKeyboardId) >= 0) {
+          found = this.hardwareKeyboardId;
+        }
+        this.applyHardwareKeyboardPresence(found);
+      }).catch((err: BusinessError) => {
+        hilog.warn(DOMAIN, TAG, 'input device list failed %{public}d', err.code);
+      });
+    } catch (err) {
+      hilog.warn(DOMAIN, TAG, 'input device list failed');
+    }
+  }
+
+  /** 按扫描结果更新 hardwareKeyboard（found < 0 表示没发现外接键盘） */
+  private applyHardwareKeyboardPresence(found: number): void {
+    const has: boolean = found >= 0;
+    if (has !== this.hardwareKeyboard) {
+      hilog.info(DOMAIN, TAG, 'Hardware keyboard presence -> %{public}s (id=%{public}d)',
+        String(has), found);
+      this.hardwareKeyboard = has;
+    }
+    if (found >= 0) {
+      this.hardwareKeyboardId = found;
+      return;
+    }
+    if (this.hardwareKeyboardId >= 0) {
+      this.hardwareKeyboardId = -1;
+      try {
+        const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        saveHardwareKeyboardId(ctx, -1);
+      } catch (e2) {
+      }
+    }
+  }
+
   aboutToAppear(): void {
     // 检测是否为 2in1/PC 设备
     this.isPC = deviceInfo.deviceType === '2in1';
-    // 监听物理键盘热插拔：键盘被移除后恢复「软键盘收起即 BLUR」的默认防线。
-    // 若上次记录的物理键盘已经不在了（应用在后台时被拔掉），这里顺手复位。
+    // 监听输入设备热插拔 + 预判「当前有没有连着外接键盘」（见 refreshHardwareKeyboardPresence）。
+    // 键盘被移除后恢复「软键盘收起即 BLUR」的默认防线。
     try {
-      if (this.hardwareKeyboard) {
-        inputDevice.getDeviceList().then((ids: Array<number>) => {
-          if (ids.indexOf(this.hardwareKeyboardId) < 0) {
-            this.hardwareKeyboard = false;
-            this.hardwareKeyboardId = -1;
-            hilog.info(DOMAIN, TAG, 'Stored hardware keyboard is gone, blur-on-hide restored');
-          }
-        }).catch((err: BusinessError) => {
-          hilog.warn(DOMAIN, TAG, 'input device list failed %{public}d', err.code);
-        });
+      try {
+        const prefsCtx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+        const storedHwId: number = loadHardwareKeyboardId(prefsCtx);
+        if (storedHwId >= 0 && this.hardwareKeyboardId < 0) {
+          this.hardwareKeyboardId = storedHwId;
+        }
+      } catch (e0) {
       }
       if (!this.inputDeviceChangeHandler) {
         this.inputDeviceChangeHandler = (info: inputDevice.DeviceListener): void => {
           try {
-            if (info.type === 'remove' && this.hardwareKeyboard && info.deviceId === this.hardwareKeyboardId) {
-              this.hardwareKeyboard = false;
-              this.hardwareKeyboardId = -1;
-              hilog.info(DOMAIN, TAG, 'Hardware keyboard removed, blur-on-hide restored');
-            }
+            hilog.info(DOMAIN, TAG, 'Input device change: %{public}s id=%{public}d', info.type, info.deviceId);
+            this.refreshHardwareKeyboardPresence();
           } catch (e1) {
           }
         };
         inputDevice.on('change', this.inputDeviceChangeHandler);
       }
+      this.refreshHardwareKeyboardPresence();
     } catch (err) {
       hilog.warn(DOMAIN, TAG, 'Failed to register input device listener');
     }
@@ -381,7 +468,7 @@ struct Index {
           // 临时验证：文档开始阶段只读嗅探 fetch/SSE，确认能否拿到模型原始 Markdown。
           .runJavaScriptOnDocumentStart([{
             // 关掉显示优化时不要装嗅探钩子，省掉一份内存与一次请求包装
-            script: this.displayFixOn ? buildSniffScript() : '(function(){})();',
+            script: (this.displayFixOn ? buildSniffScript() : '(function(){})();'),
             scriptRules: ['*']
           }])
           .domStorageAccess(true)
@@ -509,12 +596,22 @@ struct Index {
                 this.hardwareKeyboardId = event.deviceId;
                 hilog.info(DOMAIN, TAG, 'Hardware key seen (dev=%{public}d uni=%{public}d), blur-on-hide off',
                   event.deviceId, uni);
+                // 记住这把键盘：下次冷启动时它还在，就靠 refreshHardwareKeyboardPresence 预先保持 SILENT
+                if (event.deviceId >= 0) {
+                  try {
+                    const keyCtx = this.getUIContext().getHostContext() as common.UIAbilityContext;
+                    saveHardwareKeyboardId(keyCtx, event.deviceId);
+                  } catch (e2) {
+                  }
+                }
                 this.scheduleComposerRefocus();
               }
             } catch (e) {
             }
             return false;
           })
+          // 开启系统默认的鼠标右键菜单（CUT / COPY / PASTE / SELECT_ALL），仅 API >= 24 生效
+          .attributeModifier(this.webMenuModifier)
           .onPageBegin((event) => {
             this.isLoading = true;
             // 主题探测在加载期间一律跳过：新文档首帧之前 body 是空的，
@@ -1342,6 +1439,12 @@ struct Index {
     setTimeout(() => {
       if (this.keyboardHeightVp > 0) {
         hilog.info(DOMAIN, TAG, 'Soft keyboard already shown, no fallback needed');
+        return;
+      }
+      // 外接键盘（USB / 蓝牙）连着时，系统本来就不会弹软键盘，这不是异常。
+      // 此时若仍走兜底，__dsRetryEditFocus 的 el.blur() 会让站点把重命名 / 搜索当作失去焦点而退出编辑。
+      if (this.hardwareKeyboard) {
+        hilog.info(DOMAIN, TAG, 'External keyboard attached, skip soft keyboard fallback');
         return;
       }
       hilog.info(DOMAIN, TAG, 'Soft keyboard missing for inline edit, switching mode and refocusing');

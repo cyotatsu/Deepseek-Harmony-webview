@@ -654,17 +654,28 @@ export function buildRetryFocusScript(): string {
 }
 
 /**
- * 物理键盘按键把输入框失焦之后，把焦点还给「主输入框」。
+ * 外接键盘按键把输入框失焦之后，把焦点还给「失焦前正在编辑的输入框」。
  *
- * 首次按物理键盘的键时系统会收起软键盘；那一瞬间仍走 BLUR，DOM 焦点已经丢掉了
- * （这个键本身通常也进不去）。此时只要把主输入框 focus 回来，之后（已切到 SILENT）
- * 的按键就能正常输入。已经有可编辑元素持有焦点时什么都不做，不抢用户正在编辑的内容。
+ * 首次按外接键盘的键时系统会收起软键盘；若预判没赶上、那一瞬间仍走了 BLUR，
+ * DOM 焦点已经丢掉了（这个键本身通常也进不去）。此时先把焦点还给失焦前聚焦的
+ * 可编辑元素（重命名 / 搜索框 / 内联编辑 / 主输入框都算），它已被站点卸载才退回主输入框。
+ * 已经有可编辑元素持有焦点时什么都不做，不抢用户正在编辑的内容。
  */
 export function buildRefocusComposerScript(): string {
   return `(function () {
     try {
       var ae = document.activeElement;
       if (ae && ae.matches && ae.matches('textarea, input, [contenteditable="true"]')) { return 'already-focused'; }
+      var last = window.__dsLastEditable;
+      if (last && document.contains(last) && last.matches && last.matches('textarea, input, [contenteditable="true"]')) {
+        try {
+          var lr = last.getBoundingClientRect();
+          if (lr.width > 0 && lr.height > 0) {
+            last.focus();
+            if (document.activeElement === last) { return 'refocused-last'; }
+          }
+        } catch (eLast) { }
+      }
       var el = null;
       var c = window.__dsComposer;
       if (c && document.contains(c)) {
@@ -1435,6 +1446,9 @@ export function buildComposerAutoHideScript(): string {
       document.addEventListener('focusin', function (ev) {
         var t = ev.target;
         if (t && t.matches && t.matches('${EDITABLE_SELECTOR}')) {
+          // 记下最近聚焦的可编辑元素：外接键盘首键造成失焦后，refocus 脚本按它把焦点还回去
+          // （主输入框、重命名、搜索框、内联编辑一视同仁）。
+          window.__dsLastEditable = t;
           // 判据统一为「是不是主对话框自己的输入框」（真实包含关系）。
           // 不能用 isInBottomCard：消息列表自身 sticky，会把列表里的编辑框误判成主对话框，
           // 于是编辑历史消息时既不补焦、也不上报 —— 正是「有公式/表格时不隐藏」的同一根因。
@@ -1465,7 +1479,7 @@ export function buildComposerAutoHideScript(): string {
         }
         window.__dsApplyComposerAutoHide();
       }, true);
-      document.addEventListener('focusout', function () {
+      document.addEventListener('focusout', function (ev) {
         // 焦点切换有先后：延后一帧再评估，避免读到「还没有新焦点」的中间态
         setTimeout(function () { window.__dsApplyComposerAutoHide(); }, 50);
       }, true);

@@ -39,6 +39,8 @@ const KEY_WEB_DARK: string = 'web_dark';
 
 /** 「显示优化」开关（公式补渲染 / 表格修复 / 排版兜底 CSS），默认开启 */
 const KEY_DISPLAY_FIX: string = 'web_display_fix';
+/** 上次见到的外接键盘设备 id（-1 = 无）。冷启动时该设备还在，就预先按「外接键盘」处理 */
+const KEY_HW_KEYBOARD_ID: string = 'hardware_keyboard_id';
 
 function openStore(context: common.Context): preferences.Preferences | null {
   try {
@@ -374,5 +376,36 @@ export function saveWebDark(context: common.Context, dark: boolean): void {
     });
   } catch (err) {
     hilog.warn(DOMAIN, TAG, 'Failed to save web dark flag');
+  }
+}
+
+/** 读取上次记录的外接键盘设备 id（-1 = 没有记录） */
+export function loadHardwareKeyboardId(context: common.Context): number {
+  const store: preferences.Preferences | null = openStore(context);
+  if (!store) {
+    return -1;
+  }
+  try {
+    const v: number = store.getSync(KEY_HW_KEYBOARD_ID, -1) as number;
+    return v >= 0 ? v : -1;
+  } catch (err) {
+    hilog.warn(DOMAIN, TAG, 'Failed to load hardware keyboard id');
+    return -1;
+  }
+}
+
+/** 保存外接键盘设备 id（-1 = 清零） */
+export function saveHardwareKeyboardId(context: common.Context, id: number): void {
+  const store: preferences.Preferences | null = openStore(context);
+  if (!store) {
+    return;
+  }
+  try {
+    store.putSync(KEY_HW_KEYBOARD_ID, id);
+    store.flush().catch(() => {
+      hilog.warn(DOMAIN, TAG, 'Failed to flush hardware keyboard id');
+    });
+  } catch (err) {
+    hilog.warn(DOMAIN, TAG, 'Failed to save hardware keyboard id');
   }
 }

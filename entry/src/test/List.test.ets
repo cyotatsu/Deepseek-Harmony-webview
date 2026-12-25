@@ -5,6 +5,7 @@ import webInputGuardTest from './WebInputGuard.test';
 import backPolicyTest from './BackPolicy.test';
 import floatingLayoutTest from './FloatingLayout.test';
 import fontZoomTest from './FontZoom.test';
+import hardwareKeyboardTest from './HardwareKeyboard.test';
 
 export default function testsuite() {
   localUnitTest();
@@ -14,4 +15,5 @@ export default function testsuite() {
   backPolicyTest();
   floatingLayoutTest();
   fontZoomTest();
+  hardwareKeyboardTest();
 }
